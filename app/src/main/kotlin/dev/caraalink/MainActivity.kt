@@ -50,13 +50,30 @@ class MainActivity : ComponentActivity() {
             androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
-        Log.i(TAG, "onCreate: launch intent action=${intent?.action} extras=${intent?.extras}")
+        Log.i(TAG, "onCreate: pkg=${BuildConfig.APPLICATION_ID} versionCode=${BuildConfig.VERSION_CODE} versionName=${BuildConfig.VERSION_NAME} action=${intent?.action} extras=${intent?.extras}")
+        val lastCrashTrace = runCatching { dev.caraalink.diagnostics.CrashMarker.peekLastCrashTrace(this) }.getOrNull()
         dev.caraalink.diagnostics.CrashMarker.consumeLastCrash(this)?.let { summary ->
             Toast.makeText(this, "Restarted after a crash: $summary", Toast.LENGTH_LONG).show()
+            runCatching {
+                val preview = (lastCrashTrace ?: summary).lines().take(18).joinToString("\n")
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Crash Log Terakhir")
+                    .setMessage(preview)
+                    .setPositiveButton("OK", null)
+                    .setNeutralButton("Copy") { _, _ ->
+                        val cm = getSystemService(android.content.ClipboardManager::class.java)
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("AA-Bridge Crash", lastCrashTrace ?: summary))
+                        Toast.makeText(this, "Crash log copied", Toast.LENGTH_SHORT).show()
+                    }
+                    .show()
+            }
         }
-        dev.caraalink.update.UpdateChecker.checkIfDue(this)
-        maybeAutoStartOnAttach(intent, recreated = savedInstanceState != null)
-        maybeStartAaTls(intent)
+        runCatching { dev.caraalink.update.UpdateChecker.checkIfDue(this) }
+            .onFailure { Log.w(TAG, "UpdateChecker failed", it) }
+        runCatching { maybeAutoStartOnAttach(intent, recreated = savedInstanceState != null) }
+            .onFailure { Log.e(TAG, "maybeAutoStartOnAttach failed", it) }
+        runCatching { maybeStartAaTls(intent) }
+            .onFailure { Log.e(TAG, "maybeStartAaTls failed", it) }
         carLaunchPending = launchedByCar(intent)
         val firstScreen = if (AppSettings.setupComplete(this)) Screen.HOME else Screen.SETUP
         setContent {
@@ -206,7 +223,11 @@ class MainActivity : ComponentActivity() {
         // Opening the app connects to the remembered car; the cable and a running attempt both win.
         // Without Nearby devices the scan can only fail; Home's Connect without a cable asks for it instead.
         val canScan = checkSelfPermission(dev.caraalink.ui.NEARBY_PERMISSION) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (canScan && dev.caraalink.ui.shouldAutoConnect(dev.caraalink.connection.ConnectionStateHolder.snapshot, AppSettings.wirelessCar(this) != null)) {
+        val hasWirelessCar = AppSettings.wirelessCar(this) != null
+        val snapshot = dev.caraalink.connection.ConnectionStateHolder.snapshot
+        val autoWireless = canScan && dev.caraalink.ui.shouldAutoConnect(snapshot, hasWirelessCar)
+        Log.i(TAG, "onStart: canScan=$canScan hasWirelessCar=$hasWirelessCar autoWireless=$autoWireless link=${snapshot.link} wireless=${snapshot.wireless}")
+        if (autoWireless) {
             dev.caraalink.ui.startWireless(this)
         } else {
             maybeStartAdbMode()
@@ -215,19 +236,39 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Starts listening for a car that connects through USB debugging (ADB). These cars don't trigger a USB attach,
-     * so nothing else would start it. Does nothing if USB debugging or the setting is off, the app was opened by
-     * a USB attach, or something is already connected.
+     * so nothing else would start it. Force-starts even if ADB_ENABLED reads 0 so diagnostic logs confirm whether
+     * the head unit reaches ports 5903/10922/10921/10920.
      */
     private fun maybeStartAdbMode() {
-        if (intent?.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
-        if (!AppSettings.adbHostMode(this)) return
-        val adbOn = android.provider.Settings.Global.getInt(contentResolver, android.provider.Settings.Global.ADB_ENABLED, 0) == 1
+        val action = intent?.action
+        val hostModeSetting = AppSettings.adbHostMode(this)
+        val adbRaw = runCatching {
+            android.provider.Settings.Global.getInt(contentResolver, android.provider.Settings.Global.ADB_ENABLED, -1)
+        }.getOrDefault(-2)
         val snapshot = dev.caraalink.connection.ConnectionStateHolder.snapshot
-        if (!adbOn || snapshot.link != dev.caraalink.connection.CarLink.NONE) return
-        Log.i(TAG, "maybeStartAdbMode: USB debugging is on, listening for a car")
-        startForegroundService(
-            Intent(this, UsbLinkForegroundService::class.java).setAction(UsbLinkForegroundService.ACTION_START_ADB_SESSION),
-        )
+        Log.i(TAG, "maybeStartAdbMode: action=$action adbHostMode=$hostModeSetting adbEnabled=$adbRaw link=${snapshot.link} wireless=${snapshot.wireless}")
+        if (action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
+            Log.i(TAG, "maybeStartAdbMode: skip (USB_ACCESSORY_ATTACHED)")
+            return
+        }
+        if (!hostModeSetting) {
+            Log.i(TAG, "maybeStartAdbMode: skip (adbHostMode setting off)")
+            return
+        }
+        if (snapshot.link != dev.caraalink.connection.CarLink.NONE) {
+            Log.i(TAG, "maybeStartAdbMode: skip (link active: ${snapshot.link})")
+            return
+        }
+        Log.i(TAG, "maybeStartAdbMode: force-starting ADB session (adbEnabled=$adbRaw)")
+        runCatching {
+            startForegroundService(
+                Intent(this, UsbLinkForegroundService::class.java).setAction(UsbLinkForegroundService.ACTION_START_ADB_SESSION),
+            )
+        }.onFailure { e ->
+            Log.e(TAG, "maybeStartAdbMode: startForegroundService failed", e)
+        }
+    }
+
     /** The car's USB attach opens the app right as the driver sets off; no pop-up then. */
     private fun launchedByCar(intent: Intent?): Boolean =
         intent?.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED &&

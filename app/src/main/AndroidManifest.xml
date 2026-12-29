@@ -89,6 +89,13 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice|microphone|location" />
 
+        <!-- Explicit FQN required because namespace=dev.caraalink while applicationId=net.easyconn.carman.wws -->
+        <activity
+            android:name="net.easyconn.carman.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
 
         <provider
             android:name="androidx.core.content.FileProvider"

@@ -95,8 +95,14 @@ class LegacyControlSession(
             log("CMD ${hex(command)} http request (not made, answering REQUEST ERROR!): ${url.take(120)}${if (url.length > 120) "..." else ""} (${url.length} chars)")
             string(REQUEST_ERROR)
         }
+        CMD_EC_STATS -> {
+            val flag = r.int()
+            val stats = r.string(MAX_STATS_STRING)
+            log("CMD ${hex(command)} ec stats: flag=$flag (${stats.length} chars) -> 1")
+            int(1)
+        }
         else -> {
-            log("CMD ${hex(command)} UNKNOWN, not answered; following bytes: ${r.remainingHex()}")
+            log("CMD ${hex(command)} UNKNOWN, not answered; remaining hex: ${r.remainingHex()}")
             broken = true
             null
         }
@@ -120,9 +126,9 @@ class LegacyControlSession(
             return v
         }
 
-        fun string(): String {
+        fun string(maxLength: Int = MAX_STRING): String {
             val length = int()
-            if (length < 0 || length > MAX_STRING) throw Malformed("string length $length")
+            if (length < 0 || length > maxLength) throw Malformed("string length $length")
             if (pos + length > b.size) throw NeedMore
             val s = String(b, pos, length, Charsets.UTF_8)
             pos += length
@@ -145,9 +151,11 @@ class LegacyControlSession(
         private const val CMD_APP_VERSION = 0x09
         private const val CMD_HTTP_RESPONSE = 0x08
         private const val CMD_ENVIRONMENT = 0x8001
+        private const val CMD_EC_STATS = 0x8028
         private const val CMD_USING_CARMAN = 0x8031
         private const val CMD_CHECK_UPDATE = 0x803D
         private const val MAX_STRING = 10240
+        private const val MAX_STATS_STRING = 2 * 1024 * 1024
         private const val REQUEST_ERROR = "REQUEST ERROR!"
 
         /** The version number the official CarbitLink 6.6.0 app gives when asked. The car may need at least that. */

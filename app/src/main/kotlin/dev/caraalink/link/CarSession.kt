@@ -15,6 +15,8 @@ import dev.caraalink.usb.UsbAccessoryConnection
 import dev.caraalink.video.CarDisplay
 import dev.caraalink.video.CarScreen
 import dev.caraalink.video.CarVideoEncoder
+import dev.caraalink.video.VideoEncoder
+import dev.caraalink.video.XvidMpeg4Encoder
 import org.json.JSONObject
 import java.util.ArrayDeque
 
@@ -36,7 +38,7 @@ class CarSession(
     private var transport: CarTransport? = null
     private var config: CaptureConfig? = null
     private var lastBitRate: Int = -1
-    private var encoder: CarVideoEncoder? = null
+    private var encoder: VideoEncoder? = null
     private var pxc: PxcChannel? = null
     private val features = CarFeatures(context)
     private val display = CarDisplay(context, onOpenAa = { openAndroidAuto() })
@@ -104,7 +106,8 @@ class CarSession(
         val ctrl = MirrorControlChannel(logger, this, context)
         val data = MirrorDataChannel(logger, this)
         val power = context.getSystemService(android.os.PowerManager::class.java)
-        val legacy = LegacyControlHandler(logger) { power?.isInteractive != false }
+        val screenOn = { power?.isInteractive != false }
+        val legacy = LegacyControlHandler(logger, screenOn)
         return { service ->
             when (service) {
                 "tcp:5903" -> legacy
@@ -434,12 +437,75 @@ class CarSession(
         }
         lastBitRate = bitRate
         encoder?.release()
-        val enc = CarVideoEncoder(config.encodeWidth, config.encodeHeight, fps, bitRate, ::onEncodedFrame, logger::log)
-        try {
-            enc.start()
-        } catch (e: Exception) {
-            logger.log("encoder start failed: $e")
-            return
+        encoder = null
+        val enc: VideoEncoder = if (config.useMpeg4) {
+            val mimeType = android.media.MediaFormat.MIMETYPE_VIDEO_MPEG4
+            val hwCodec = CarVideoEncoder.findSupportedCodecName(
+                mimeType,
+                config.encodeWidth,
+                config.encodeHeight,
+                logger::log,
+            )
+            var started: VideoEncoder? = null
+            if (hwCodec != null) {
+                val candidate = CarVideoEncoder(
+                    config.encodeWidth,
+                    config.encodeHeight,
+                    fps,
+                    bitRate,
+                    ::onEncodedFrame,
+                    logger::log,
+                    mimeType = mimeType,
+                    codecName = hwCodec,
+                )
+                try {
+                    candidate.start()
+                    started = candidate
+                } catch (e: Exception) {
+                    candidate.release()
+                    logger.log("hardware MPEG-4 encoder $hwCodec start failed, falling back to XviD: $e")
+                }
+            } else {
+                logger.log("no MediaCodec MPEG-4 encoder supports ${config.encodeWidth}x${config.encodeHeight}, using XviD fallback")
+            }
+            if (started != null) {
+                started
+            } else {
+                val sw = XvidMpeg4Encoder(
+                    config.encodeWidth,
+                    config.encodeHeight,
+                    fps,
+                    bitRate,
+                    ::onEncodedFrame,
+                    logger::log,
+                )
+                try {
+                    sw.start()
+                    sw
+                } catch (e: Exception) {
+                    sw.release()
+                    logger.log("encoder start failed: $e")
+                    return
+                }
+            }
+        } else {
+            val candidate = CarVideoEncoder(
+                config.encodeWidth,
+                config.encodeHeight,
+                fps,
+                bitRate,
+                ::onEncodedFrame,
+                logger::log,
+                mimeType = android.media.MediaFormat.MIMETYPE_VIDEO_AVC,
+            )
+            try {
+                candidate.start()
+                candidate
+            } catch (e: Exception) {
+                candidate.release()
+                logger.log("encoder start failed: $e")
+                return
+            }
         }
         synchronized(frameLock) {
             codecConfig = null
@@ -540,7 +606,11 @@ class CarSession(
     private fun sendFrameLocked(stream: MirrorStream, frame: ByteArray) {
         val cfg = codecConfig
         if (!configSent && cfg != null) {
-            stream.write(MirrorDataChannel.frame(cfg) + MirrorDataChannel.frame(frame))
+            if (config?.useMpeg4 == true) {
+                stream.write(MirrorDataChannel.frame(combineMpeg4Config(cfg, frame)))
+            } else {
+                stream.write(MirrorDataChannel.frame(cfg) + MirrorDataChannel.frame(frame))
+            }
             configSent = true
         } else {
             stream.write(MirrorDataChannel.frame(frame))
@@ -553,6 +623,7 @@ class CarSession(
         framesEncoded++
         if (!isConfig) dev.caraalink.diagnostics.PerfStats.recordMirrorFrame(data.size)
         if (framesEncoded <= 2) logger.log("encoder output #$framesEncoded config=$isConfig key=$isKey ${data.size} bytes")
+        if (isConfig || framesEncoded <= 3) logger.logBytes("encoder out #$framesEncoded cfg=$isConfig key=$isKey", data, minOf(data.size, 32))
         val pull = (config?.wantFps ?: 0) == 0
         synchronized(frameLock) {
             if (isConfig) {
@@ -627,5 +698,15 @@ class CarSession(
             java.net.ServerSocket(port, 1, java.net.InetAddress.getByName("127.0.0.1")).close()
             false
         }.getOrElse { it is java.net.BindException }
+
+        /** True if [frame] already starts with an MPEG-4 Part 2 VOS/VO/VOL start code (00 00 01 B0/B5/20). */
+        internal fun startsWithMpeg4Config(frame: ByteArray): Boolean =
+            frame.size >= 4 &&
+                frame[0] == 0.toByte() && frame[1] == 0.toByte() && frame[2] == 1.toByte() &&
+                (frame[3] == 0xB0.toByte() || frame[3] == 0xB5.toByte() || (frame[3].toInt() and 0xF0) == 0x20)
+
+        /** Combines cached VOS/VOL [config] ahead of [frame] inside one MPEG-4 payload unless already present. */
+        internal fun combineMpeg4Config(config: ByteArray?, frame: ByteArray): ByteArray =
+            if (config == null || config.isEmpty() || startsWithMpeg4Config(frame)) frame else config + frame
     }
 }

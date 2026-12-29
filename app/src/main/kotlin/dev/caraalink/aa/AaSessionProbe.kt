@@ -1029,6 +1029,6 @@ class AaSessionProbe(
 
 /** Daemon thread at display priority, for the video and touch path. */
 private fun urgentThread(r: Runnable, name: String) = Thread({
-    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
     r.run()
 }, name).apply { isDaemon = true }

@@ -181,9 +181,13 @@ object AaServiceDiscovery {
         // adaptive bitrate is making 1080p blocky. Only changes what the
         // *default* (non-custom) path resolves to -- Custom resolution
         // still wins outright below when it's set.
-        val defaultRes = if (AppSettings.videoDownscale720p(context)) {
-            if (portrait) AaResolution.R720X1280 else AaResolution.R1280X720
-        } else if (portrait) AaResolution.R1080X1920 else AaResolution.R1920X1080
+        val defaultRes = defaultResolution(
+            portrait = portrait,
+            downscale720p = AppSettings.videoDownscale720p(context),
+            carWidth = dev.caraalink.link.CarScreenInfo.width,
+            carHeight = dev.caraalink.link.CarScreenInfo.height,
+            preview = preview,
+        )
         val resolution = if (customWh != null) {
             val (w, h) = customWh
             candidates.minByOrNull { kotlin.math.abs(it.width * it.height - w * h) } ?: defaultRes
@@ -232,6 +236,19 @@ object AaServiceDiscovery {
             widthMargin = widthMargin, heightMargin = heightMargin,
             phoneMediaAudio = AppSettings.aaAudioRoute(context) == AppSettings.AaAudioRoute.PHONE_DIRECT,
         )
+    }
+
+    internal fun defaultResolution(
+        portrait: Boolean,
+        downscale720p: Boolean,
+        carWidth: Int,
+        carHeight: Int,
+        preview: Boolean,
+    ): AaResolution = when {
+        !preview && !portrait && carWidth in 1..800 && carHeight in 1..480 -> AaResolution.R800X480
+        downscale720p -> if (portrait) AaResolution.R720X1280 else AaResolution.R1280X720
+        portrait -> AaResolution.R1080X1920
+        else -> AaResolution.R1920X1080
     }
 
     /**
