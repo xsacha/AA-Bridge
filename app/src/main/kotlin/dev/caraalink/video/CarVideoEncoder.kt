@@ -2,6 +2,7 @@ package dev.caraalink.video
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
@@ -10,27 +11,33 @@ import android.os.Process
 import android.view.Surface
 
 /**
- * Surface-input H.264 encoder. Whatever is drawn to [inputSurface] (our car
- * home screen or Android Auto) comes out as Annex-B NAL units,
+ * Surface-input H.264 / MPEG-4 encoder. Whatever is drawn to [inputSurface] (our car
+ * home screen or Android Auto) comes out as elementary stream bytes,
  * which is what the head unit's mirror data channel carries.
  */
 class CarVideoEncoder(
-    val width: Int,
-    val height: Int,
+    override val width: Int,
+    override val height: Int,
     private val fps: Int,
     private val bitRate: Int,
     private val onFrame: (data: ByteArray, isConfig: Boolean, isKey: Boolean) -> Unit,
     /** The session log file; some phones (vivo) cut off the app's logcat seconds after launch. */
     private val log: (String) -> Unit,
-) {
-    private val thread = HandlerThread("CarVideoEncoder", Process.THREAD_PRIORITY_URGENT_DISPLAY).also { it.start() }
-    private val codec: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-    lateinit var inputSurface: Surface
+    private val mimeType: String = MediaFormat.MIMETYPE_VIDEO_AVC,
+    private val codecName: String? = null,
+) : VideoEncoder {
+    private val thread = HandlerThread("CarVideoEncoder", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
+    private val codec: MediaCodec = if (codecName != null) {
+        MediaCodec.createByCodecName(codecName)
+    } else {
+        MediaCodec.createEncoderByType(mimeType)
+    }
+    override lateinit var inputSurface: Surface
         private set
     @Volatile private var released = false
 
-    fun start() {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+    override fun start() {
+        val format = MediaFormat.createVideoFormat(mimeType, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
@@ -38,11 +45,18 @@ class CarVideoEncoder(
             // Repeating every frame interval can slip copies between AA's frames and overflow the pull queue.
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-            // 1920-wide frames exceed Level 3.1. QDLink 1.9.8 switches to 4.0 there too.
-            val level = if (maxOf(width, height) >= 1920) MediaCodecInfo.CodecProfileLevel.AVCLevel4 else MediaCodecInfo.CodecProfileLevel.AVCLevel31
-            setInteger(MediaFormat.KEY_LEVEL, level)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            if (mimeType == MediaFormat.MIMETYPE_VIDEO_MPEG4) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.MPEG4ProfileSimple)
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.MPEG4Level5)
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            } else {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                // 1920-wide frames exceed Level 3.1. QDLink 1.9.8 switches to 4.0 there too.
+                val level = if (maxOf(width, height) >= 1920) MediaCodecInfo.CodecProfileLevel.AVCLevel4 else MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                setInteger(MediaFormat.KEY_LEVEL, level)
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
             // No KEY_PRIORITY / KEY_OPERATING_RATE / QTI low-latency: 1.2.0 added them and two users' encoders
             // then never output a frame, so the car hung on initializing. 1.1.1 ran without them.
         }
@@ -80,29 +94,66 @@ class CarVideoEncoder(
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
-            // Some encoders reject the baseline/level/low-latency hints; retry plain.
+            // Some encoders reject the profile/level/low-latency/B-frame hints; retry plain.
             log("encoder configure with hints failed, retrying plain: $e")
-            listOf(MediaFormat.KEY_PROFILE, MediaFormat.KEY_LEVEL, MediaFormat.KEY_LOW_LATENCY).forEach { format.removeKey(it) }
+            listOf(
+                MediaFormat.KEY_PROFILE,
+                MediaFormat.KEY_LEVEL,
+                MediaFormat.KEY_LOW_LATENCY,
+                MediaFormat.KEY_MAX_B_FRAMES,
+            ).forEach { format.removeKey(it) }
             codec.reset()
             codec.setCallback(callback, handler)
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
         inputSurface = codec.createInputSurface()
         codec.start()
-        log("encoder started: ${codec.name} ${width}x$height ${fps}fps ${bitRate}bps")
+        log("encoder started: ${codec.name} $mimeType ${width}x$height ${fps}fps ${bitRate}bps")
     }
 
-    fun requestKeyFrame() {
+    override fun requestKeyFrame() {
         if (released) return
         runCatching { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
     }
 
-    fun release() {
+    override fun release() {
         if (released) return
         released = true
         runCatching { codec.stop() }
         runCatching { codec.release() }
-        runCatching { inputSurface.release() }
+        if (::inputSurface.isInitialized) runCatching { inputSurface.release() }
         thread.quitSafely()
+    }
+
+    companion object {
+        /**
+         * Finds a MediaCodec encoder supporting [mimeType] at [width]x[height], preferring
+         * hardware-accelerated encoders. Returns null when none match (for example, devices
+         * whose only MPEG-4 encoder is AOSP's 176x144 `c2.android.mpeg4.encoder`).
+         */
+        fun findSupportedCodecName(
+            mimeType: String,
+            width: Int,
+            height: Int,
+            log: (String) -> Unit,
+        ): String? {
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val matches = ArrayList<Pair<Boolean, String>>()
+            for (info in infos) {
+                if (!info.isEncoder) continue
+                val supportsMime = info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
+                if (!supportsMime) continue
+                val caps = runCatching { info.getCapabilitiesForType(mimeType) }.getOrNull() ?: continue
+                val vc = caps.videoCapabilities
+                val supported = vc?.isSizeSupported(width, height) == true
+                val hw = info.isHardwareAccelerated
+                log(
+                    "codec probe $mimeType: ${info.name} hw=$hw " +
+                        "w=${vc?.supportedWidths} h=${vc?.supportedHeights} ok(${width}x$height)=$supported",
+                )
+                if (supported) matches += hw to info.name
+            }
+            return matches.sortedByDescending { it.first }.firstOrNull()?.second
+        }
     }
 }

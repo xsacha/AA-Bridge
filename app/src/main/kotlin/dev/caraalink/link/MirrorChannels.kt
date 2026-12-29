@@ -17,9 +17,21 @@ data class CaptureConfig(
     val supportExtendProtocol: Int,
     /** CarbitLink sizes go down to a multiple of 16. QDLink only rounds to even. */
     val align: Int = 16,
+    val supportCodec: Int = 0,
 ) {
     val encodeWidth get() = width and (align - 1).inv()
     val encodeHeight get() = height and (align - 1).inv()
+
+    val chosenEncoder: Int
+        get() = when {
+            wantEncoder == MirrorControlChannel.MPEG4 -> MirrorControlChannel.MPEG4
+            wantEncoder == MirrorControlChannel.H264 -> MirrorControlChannel.H264
+            (supportCodec and MirrorControlChannel.H264) != 0 -> MirrorControlChannel.H264
+            (supportCodec and MirrorControlChannel.MPEG4) != 0 -> MirrorControlChannel.MPEG4
+            else -> MirrorControlChannel.H264
+        }
+
+    val useMpeg4: Boolean get() = chosenEncoder == MirrorControlChannel.MPEG4
 
     companion object {
         fun parse(b: ByteArray): CaptureConfig {
@@ -28,7 +40,7 @@ data class CaptureConfig(
             val h = bb.short.toInt() and 0xFFFF
             val fps = bb.int
             val enc = bb.int.let { if (it == 0) 1 else it }
-            bb.int // supportCodec
+            val supportCodec = bb.int
             bb.short; bb.short // min/max quality
             val bitRate = bb.int
             var orientation = 0
@@ -41,7 +53,7 @@ data class CaptureConfig(
                 bb.get() // videoType
                 ext = bb.get().toInt()
             }
-            return CaptureConfig(w, h, fps, enc, bitRate, orientation, displayId, ext)
+            return CaptureConfig(w, h, fps, enc, bitRate, orientation, displayId, ext, supportCodec = supportCodec)
         }
     }
 }
@@ -140,10 +152,10 @@ class MirrorControlChannel(
             REQ_HEARTBEAT -> stream.write(req(0x41, null))
             REQ_CONFIG_CAPTURE -> {
                 val cfg = CaptureConfig.parse(body)
-                logger.log("CONFIG_CAPTURE $cfg")
+                logger.log("CONFIG_CAPTURE $cfg (chosenEncoder=${cfg.chosenEncoder})")
                 host.onCaptureConfig(cfg)
                 val rly = ByteBuffer.allocate(if (cfg.supportExtendProtocol != 0) 9 else 8).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(H264).putShort(cfg.encodeWidth.toShort()).putShort(cfg.encodeHeight.toShort())
+                    .putInt(cfg.chosenEncoder).putShort(cfg.encodeWidth.toShort()).putShort(cfg.encodeHeight.toShort())
                 if (cfg.supportExtendProtocol != 0) rly.put(cfg.supportExtendProtocol.toByte())
                 stream.write(req(0x11, rly.array()))
             }
@@ -175,7 +187,9 @@ class MirrorControlChannel(
         const val REQ_DATA_START = 0x70
         const val RLY_UN_SUPPORT = 0x7F02
         const val RLY_INIT_FAILED = 0x7F05
+        const val JPEG = 1
         const val H264 = 2
+        const val MPEG4 = 4
         const val KEY_HOME = 1042
         const val KEY_BACK = 1044
     }

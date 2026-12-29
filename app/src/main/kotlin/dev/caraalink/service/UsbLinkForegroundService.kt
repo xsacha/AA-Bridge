@@ -212,10 +212,14 @@ class UsbLinkForegroundService : Service() {
      */
     private fun beginAdbSession() {
         // startForegroundService() requires this even when there turns out to be nothing to do.
+        // Catch Exception (including ForegroundServiceStartNotAllowedException / InvalidForegroundServiceTypeException
+        // on Android 12–17), not just SecurityException.
         try {
             startForegroundWithMic()
-        } catch (e: SecurityException) {
-            Log.w(TAG, "startForeground refused for the ADB-mode session", e)
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground refused for the ADB-mode session", e)
+            phoneLog.log("startForeground failed for ADB session: ${Log.getStackTraceString(e)}")
+            ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.ERROR, lastError = "FGS start failed: ${e.javaClass.simpleName}: ${e.message}") }
             stopSelf()
             return
         }
@@ -226,20 +230,30 @@ class UsbLinkForegroundService : Service() {
         }
         Log.i(TAG, "beginAdbSession")
         stopping = false
-        acquireWakeLock()
-        lateinit var s: CarSession
-        s = CarSession(this, null) { reason ->
-            handler.post {
-                if (session === s) {
-                    Log.i(TAG, "ADB-mode session ended: $reason")
-                    session = null
-                    stopSelfCleanly()
+        runCatching { acquireWakeLock() }.onFailure { e ->
+            Log.w(TAG, "acquireWakeLock failed", e)
+            phoneLog.log("acquireWakeLock failed: ${e.message}")
+        }
+        runCatching {
+            lateinit var s: CarSession
+            s = CarSession(this, null) { reason ->
+                handler.post {
+                    if (session === s) {
+                        Log.i(TAG, "ADB-mode session ended: $reason")
+                        session = null
+                        stopSelfCleanly()
+                    }
                 }
             }
+            session = s
+            s.startAdbMode()
+            watchUsbForAdbMode()
+        }.onFailure { e ->
+            Log.e(TAG, "beginAdbSession failed", e)
+            phoneLog.log("beginAdbSession failed: ${Log.getStackTraceString(e)}")
+            ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.ERROR, lastError = "ADB session failed: ${e.javaClass.simpleName}: ${e.message}") }
+            stopSelfCleanly()
         }
-        session = s
-        s.startAdbMode()
-        watchUsbForAdbMode()
     }
 
     /**

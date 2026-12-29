@@ -59,4 +59,48 @@ class AaServiceDiscoveryTest {
         assertEquals(0, widthMargin)
         assertEquals(0, heightMargin)
     }
+
+    @Test
+    fun `small landscape car screen (800x480) selects native 800x480 regardless of downscale toggle`() {
+        assertEquals(
+            AaResolution.R800X480,
+            AaServiceDiscovery.defaultResolution(portrait = false, downscale720p = true, carWidth = 800, carHeight = 480, preview = false),
+        )
+        assertEquals(
+            AaResolution.R800X480,
+            AaServiceDiscovery.defaultResolution(portrait = false, downscale720p = false, carWidth = 800, carHeight = 480, preview = false),
+        )
+    }
+
+    @Test
+    fun `wide or HD landscape car screen respects downscale720p toggle`() {
+        assertEquals(
+            AaResolution.R1280X720,
+            AaServiceDiscovery.defaultResolution(portrait = false, downscale720p = true, carWidth = 1920, carHeight = 720, preview = false),
+        )
+        assertEquals(
+            AaResolution.R1920X1080,
+            AaServiceDiscovery.defaultResolution(portrait = false, downscale720p = false, carWidth = 1920, carHeight = 720, preview = false),
+        )
+    }
+
+    @Test
+    fun `preview mode does not force 800x480 even when last car was 800x480`() {
+        assertEquals(
+            AaResolution.R1280X720,
+            AaServiceDiscovery.defaultResolution(portrait = false, downscale720p = true, carWidth = 800, carHeight = 480, preview = true),
+        )
+    }
+
+    @Test
+    fun `portrait car and unknown car dimensions keep existing defaults`() {
+        assertEquals(
+            AaResolution.R720X1280,
+            AaServiceDiscovery.defaultResolution(portrait = true, downscale720p = true, carWidth = 480, carHeight = 800, preview = false),
+        )
+        assertEquals(
+            AaResolution.R1280X720,
+            AaServiceDiscovery.defaultResolution(portrait = false, downscale720p = true, carWidth = 0, carHeight = 0, preview = false),
+        )
+    }
 }

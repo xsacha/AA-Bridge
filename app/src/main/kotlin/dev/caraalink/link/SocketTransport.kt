@@ -44,8 +44,8 @@ class SocketTransport(
         for (port in if (adbMode) ADB_PORTS else PORTS) {
             val server = try {
                 ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(port)) }
-            } catch (e: IOException) {
-                logger.log("listen on $port failed: ${e.message}")
+            } catch (e: Exception) {
+                logger.log("listen on $port failed: ${e.javaClass.simpleName}: ${e.message}")
                 continue
             }
             servers += server
@@ -82,10 +82,10 @@ class SocketTransport(
                 runCatching { socket.close() }
                 continue
             }
-            val stream = SocketStream(nextId.getAndIncrement(), socket)
+            val stream = SocketStream(nextId.getAndIncrement(), socket, port)
             streams += stream
             thread(name = "SocketTransport-read-$port", isDaemon = true) {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                if (port == 10920) Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
                 readLoop(stream, handler, port)
             }
         }
@@ -101,7 +101,7 @@ class SocketTransport(
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
-                if (reads++ < 2) logger.logBytes("RX tcp:$port", buf, n)
+                if (reads++ < 2) logger.logBytes("RX tcp:$port", buf, minOf(n, 256))
                 synchronized(dispatch) { handler.onData(stream, buf.copyOf(n)) }
             }
         } catch (e: IOException) {
@@ -114,13 +114,13 @@ class SocketTransport(
         if (!adbMode && port == PXC_PORT) stop(reason)
     }
 
-    inner class SocketStream(override val localId: Int, val socket: Socket) : MirrorStream {
+    inner class SocketStream(override val localId: Int, val socket: Socket, private val port: Int) : MirrorStream {
         private val queue = LinkedBlockingQueue<Queued>()
         @Volatile override var closed = false
             private set
 
         private val writer = thread(name = "SocketTransport-write-$localId", isDaemon = true) {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            if (port == 10920) Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
             try {
                 val out = socket.getOutputStream()
                 while (!closed) {
